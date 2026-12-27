@@ -6,9 +6,11 @@ import { Subtitles } from './opensubtitles.mjs'
 import { sync } from './sync.mjs'
 
 const PORT = Number(process.env.PORT) || 7010, BASE = `http://127.0.0.1:${PORT}`
-const STREMIO_LANG = { pl: 'pol', en: 'eng' }
+// When Stremio already has Polish subtitles, ours get a language name of their own. Then the player
+// does not start one of ours by itself, and nothing is downloaded until someone chooses it.
+const EXTRA = 'Polski (dodatkowe)'
 const manifest = {
-  id: 'local.subtitles.converter', version: '0.1.0', name: 'My subtitles', description: 'Polish and English subtitles, converted to SRT and synced. Runs only on this computer.',
+  id: 'local.subtitles.converter', version: '0.2.0', name: 'Polskie napisy', description: 'Polskie napisy z OpenSubtitles, dopasowane do filmu. Działa tylko na tym komputerze.',
   resources: ['subtitles'], types: ['movie', 'series'], idPrefixes: ['tt'], catalogs: [],
 }
 
@@ -24,23 +26,23 @@ export function similar(a, b) {
   return x.size && y.size ? [...x].filter(w => y.has(w)).length / Math.min(x.size, y.size) : 0
 }
 
-export function choose(list, video) {
+export function choose(list, video, { inStremio = [], isSaved = () => false } = {}) {
   const rank = s => (s.fits ? 100 : 0) + similar(s.release, video.name) * 10 + Math.log10(1 + s.downloads) - (s.machine ? 20 : 0)
   const of = lang => list.filter(s => s.lang === lang).sort((a, b) => rank(b) - rank(a))
   const polish = of('pl').slice(0, 6), english = of('en')
-  // An English file that surely fits this video fixes the timing of a Polish one. When none is sure,
-  // offer the best three: the viewer sees which English one fits, and picks the Polish one with that number.
-  const sure = english.find(s => s.fits) ?? english.find(s => video.name && similar(s.release, video.name) >= 0.75)
-  const entry = (s, url, note) => ({ id: url, url: `${BASE}/${url}`, lang: STREMIO_LANG[s.lang], label: [note, s.release, s.fps && `${s.fps} fps`].filter(Boolean).join(' · ') })
-  const shown = [...new Set([sure, ...english].filter(Boolean))].slice(0, 3)
-  const synced = (s, guide, note) => entry(s, `synced/${s.id}/${guide.id}.srt`, note)
-  const out = polish.filter(s => s.fits).map(s => entry(s, `file/${s.id}.srt`, 'Fits this video'))
-  const others = polish.filter(s => !s.fits)
-  if (sure) out.push(...others.map(s => synced(s, sure, 'Synced')))
-  else others.slice(0, 2).forEach((s, p) => shown.forEach((guide, g) => out.push(synced(s, guide, `Sync EN${g + 1}${p ? ' (B)' : ''}`))))
-  out.push(...others.map(s => entry(s, `file/${s.id}.srt`, 'Original timing')))
-  shown.forEach((s, g) => out.push(entry(s, `file/${s.id}.srt`, s.fits ? 'Fits this video' : `EN${g + 1}`)))
-  return out
+  const file = s => `file/${s.id}.srt`, synced = (s, guide) => `synced/${s.id}/${guide.id}.srt`
+  const unique = urls => [...new Set(urls.filter(Boolean))]
+  // A file that surely fits this video gives its timing to the others
+  const sure = english.find(s => s.fits) ?? polish.find(s => s.fits) ?? english.find(s => video.name && similar(s.release, video.name) >= 0.75)
+  const [first, second] = polish
+  const best = s => s && (s.fits || !sure ? file(s) : synced(s, sure))
+  // At most three choices, because a long list only confuses people. With no sure match, the first two
+  // follow the timing of two different English files, and the last one is the untouched original.
+  const forPolish = !first ? [] : unique([...(sure ? [best(first), best(second)] : english.slice(0, 2).map(g => synced(first, g))), file(first), ...polish.map(file)]).slice(0, 3)
+  const forEnglish = inStremio.includes('eng') ? [] : english.slice(0, 2).map(file)
+  const saved = url => url.match(/\d+/g).every(isSaved) // every file it needs, so choosing it costs no download
+  const entries = (urls, lang) => urls.sort((a, b) => saved(b) - saved(a)).map((url, i) => ({ id: url, url: `${BASE}/${url}`, lang, label: i ? `${i + 1}. Inna wersja` : '1. Najlepsze' }))
+  return [...entries(forPolish, inStremio.includes('pol') ? EXTRA : 'pol'), ...entries(forEnglish, 'eng')]
 }
 export function createServer(subtitles) {
   const known = new Map() // language and video speed of the files we have listed
@@ -56,10 +58,11 @@ export function createServer(subtitles) {
     const list = url.match(/^\/subtitles\/(?:movie|series)\/(tt\d+(?::\d+:\d+)?)(?:\/(.*))?\.json$/)
     if (list) {
       const video = readVideo(list[1], list[2])
-      const found = await subtitles.search(video, ['pl', 'en'])
+      const [found, inStremio] = await Promise.all([subtitles.search(video, ['pl', 'en']), subtitles.inStremio(video)])
       for (const s of found) known.set(Number(s.id), s)
-      const chosen = choose(found, video)
+      const chosen = choose(found, video, { inStremio, isSaved: id => subtitles.isSaved(id) })
       console.log(`${video.imdb}: ${found.filter(s => s.lang === 'pl').length} Polish, ${found.filter(s => s.lang === 'en').length} English found for "${video.name || 'no file name'}"`)
+      for (const x of chosen) console.log(`  ${x.lang} ${x.label}: ${x.id} ${known.get(Number(x.id.match(/\d+/)[0]))?.release}`)
       return { subtitles: chosen }
     }
     const file = url.match(/^\/file\/(\d+)\.srt$/)
@@ -68,7 +71,7 @@ export function createServer(subtitles) {
     if (synced) {
       const cues = await load(synced[1]), result = sync(cues, await load(synced[2]))
       console.log(`Sync: speed ×${result.speed.toFixed(4)}, shift ${result.shift.toFixed(1)} s, ${result.cuts} cuts, ${Math.round(result.matched * 100)}% matched${result.good ? '' : ': not good enough'}`)
-      return toSrt(result.good ? result.cues : [{ start: 0.5, end: 6, text: 'Auto-sync did not work for this file.\nThis is the original timing.' }, ...cues.filter(c => c.start > 6)])
+      return toSrt(result.good ? result.cues : [{ start: 0.5, end: 6, text: 'Nie udało się dopasować tych napisów.\nWybierz inną wersję z listy.' }, ...cues.filter(c => c.start > 6)])
     }
     return null
   }

@@ -95,7 +95,7 @@ test('the add-on: listing costs no download, and choosing a file gives a synced 
   try {
     assert.equal((await (await get('/manifest.json')).json()).resources[0], 'subtitles')
     const { subtitles } = await (await get('/subtitles/movie/tt0000001/videoHash=abc&filename=Film.2010.mkv.json')).json()
-    assert.deepEqual(subtitles.map(s => [s.lang, s.label.split(' · ')[0]]), [['pol', 'Synced'], ['pol', 'Original timing'], ['eng', 'Fits this video']])
+    assert.deepEqual(subtitles.map(s => [s.lang, s.id]), [['pol', 'synced/1/2.srt'], ['pol', 'file/1.srt'], ['eng', 'file/2.srt']])
     assert.equal(calls.download, 0)
     const { cues } = parse(await (await get(new URL(subtitles[0].url).pathname)).text())
     assert.equal(cues[0].text, 'Zażółć')
@@ -104,12 +104,27 @@ test('the add-on: listing costs no download, and choosing a file gives a synced 
   } finally { server.close() }
 })
 
-test('with no sure match, each English file can be the guide', () => {
-  const list = [[1, 'pl'], [2, 'en'], [3, 'en']].map(([id, lang]) => ({ id, lang, release: 'x', downloads: 9 - id }))
-  assert.deepEqual(choose(list, readVideo('tt1')).map(s => s.label), ['Sync EN1 · x', 'Sync EN2 · x', 'Original timing · x', 'EN1 · x', 'EN2 · x'])
+const ids = (list, video, x) => choose(list, readVideo('tt1', video), x).map(s => s.id)
+const files = [[1, 'pl'], [2, 'pl'], [3, 'en'], [4, 'en'], [5, 'en']].map(([id, lang]) => ({ id, lang, release: 'x', downloads: 9 - id }))
+
+test('never more than three Polish choices, with simple names', () => {
+  assert.deepEqual(ids(files), ['synced/1/3.srt', 'synced/1/4.srt', 'file/1.srt', 'file/3.srt', 'file/4.srt'])
+  assert.deepEqual(ids(files.map(s => s.id === 4 ? { ...s, fits: true } : s)).slice(0, 3), ['synced/1/4.srt', 'synced/2/4.srt', 'file/1.srt'])
+  assert.deepEqual(ids(files.map(s => s.id === 2 ? { ...s, fits: true } : s)).slice(0, 3), ['file/2.srt', 'synced/1/2.srt', 'file/1.srt'])
+  assert.deepEqual(ids(files.slice(0, 2)), ['file/1.srt', 'file/2.srt'])
+  assert.deepEqual(ids(files.slice(2)), ['file/3.srt', 'file/4.srt'])
+  assert.deepEqual(choose(files, readVideo('tt1')).slice(0, 3).map(s => s.label), ['1. Najlepsze', '2. Inna wersja', '3. Inna wersja'])
 })
 
+test('saved files come first, and nothing is offered twice when Stremio has it', async () => {
+  assert.equal(ids(files, '', { isSaved: id => id === '1' })[0], 'file/1.srt')
+  assert.deepEqual([...new Set(choose(files, readVideo('tt1'), { inStremio: ['pol', 'eng'] }).map(s => s.lang))], ['Polski (dodatkowe)'])
+  const asked = [], subs = new Subtitles({ key: 'test', folder: mkdtempSync(path.join(tmpdir(), 'subs-')), fetch: async url => { asked.push(url); return Response.json({ subtitles: [{ lang: 'pol' }, { lang: 'pol' }] }) } })
+  assert.deepEqual(await subs.inStremio(readVideo('tt5:1:2')), ['pol'])
+  await subs.inStremio(readVideo('tt5:1:2'))
+  assert.deepEqual(asked, ['https://opensubtitles-v3.strem.io/subtitles/series/tt5:1:2.json'])
+})
 test('video details from Stremio', () => {
   assert.deepEqual(readVideo('tt1:2:3', 'videoHash=ab&filename=A.mkv'), { imdb: 'tt1', season: '2', episode: '3', hash: 'ab', name: 'A.mkv' })
-  assert.equal(choose([{ id: 1, lang: 'pl', release: 'x', downloads: 1 }], readVideo('tt1'))[0].label, 'Original timing · x')
+  assert.equal(choose([{ id: 1, lang: 'pl', release: 'x', downloads: 1 }], readVideo('tt1'))[0].label, '1. Najlepsze')
 })

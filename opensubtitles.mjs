@@ -49,6 +49,22 @@ export class Subtitles {
     return { file, day, count: used.day === day ? used.count : 0 }
   }
 
+  isSaved(id) { return existsSync(path.join(this.folder, `file-${Number(id)}.bin`)) }
+
+  // Languages that Stremio's own OpenSubtitles add-on already has for this video. Asking costs no download.
+  async inStremio(video) {
+    const id = video.season ? `series/${video.imdb}:${video.season}:${video.episode}` : `movie/${video.imdb}`
+    const file = path.join(this.folder, `stremio-${id.replace(/[^a-z0-9]+/gi, '-')}.json`)
+    const saved = existsSync(file) && JSON.parse(readFileSync(file, 'utf8'))
+    if (saved && this.now() - saved.at < DAY) return saved.langs
+    try {
+      const res = await this.fetch(`https://opensubtitles-v3.strem.io/subtitles/${id}.json`, { signal: AbortSignal.timeout(5e3) })
+      const langs = [...new Set((await res.json()).subtitles.map(s => s.lang))]
+      writeFileSync(file, JSON.stringify({ at: this.now(), langs }))
+      return langs
+    } catch { return [] } // not known: offer ours in the normal way
+  }
+
   // The original file, exactly as it was uploaded
   download(id) {
     const file = path.join(this.folder, `file-${Number(id)}.bin`)
